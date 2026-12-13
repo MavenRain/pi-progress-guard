@@ -1,0 +1,28 @@
+-- Exercise the real Serve loop with full SHA-256-sized fields and a full history.
+def twice : Bytes -> Bytes := fun (s : Bytes) => bytesConcat s s
+def timesEight : Bytes -> Bytes := fun (s : Bytes) => twice (twice (twice s))
+def batch : Bytes -> Bytes := fun (s : Bytes) => timesEight (timesEight s)
+def success : Int -> Bytes -> Bytes -> Bytes -> Bool := fun (n : Int) (out err expected : Bytes) => boolAnd (intEq n 0) (boolAnd (bytesEq out expected) (bytesEq err b""))
+
+def volumeLaw : Path (Prod Bytes (Prod Nat Nat)) (pair (twice b"ok\n") (pair (bytesLen (timesEight b"a")) (bytesLen (batch b"abc")))) (pair b"ok\nok\n" (pair 8 192)) := refl
+
+def verdictLaw : Path (Prod (Prod Bool Bool) (Prod Bool Bool)) (pair (pair (success 0 b"x" b"" b"x") (success 1 b"x" b"" b"x")) (pair (success 0 b"bad" b"" b"x") (success 0 b"x" b"bad" b"x"))) (pair (pair true false) (pair false false)) := refl
+
+-- Fill the read window, then the results window with distinct executions.
+-- A frame over 512 bytes must yield one error and leave both windows intact.
+def keyA : Bytes := batch b"a"
+def keyB : Bytes := batch b"b"
+def reading : Bytes := bytesConcat b"end read " (bytesConcat keyA (bytesConcat b" 0 ok " (bytesConcat keyB b" - -\n")))
+def shelling : Bytes := bytesConcat b"end bash " (bytesConcat keyB (bytesConcat b" 0 ok " (bytesConcat keyA b" - -\n")))
+def oversized : Bytes := bytesConcat (timesEight keyA) b"x\n"
+def calls : Bytes := bytesConcat b"call read " (bytesConcat keyA (bytesConcat b"\ncall bash " (bytesConcat keyB b"\n")))
+def traffic : Bytes := bytesConcat b"begin - - no no\n" (bytesConcat (batch reading) (bytesConcat (batch shelling) (bytesConcat oversized calls)))
+def expected : Bytes := bytesConcat b"ready-v1\n" (bytesConcat (twice (batch b"ok\n")) b"error\nblock-repeat\nstop-repeat\n")
+
+def say : Bytes -> ExitCode -> Script ExitCode := fun (s : Bytes) (code : ExitCode) => scriptBind (Result StdioErr Unit) ExitCode (writeStdout s) (fun (_ : Result StdioErr Unit) => scriptPure ExitCode code)
+
+def judge : ProcResult -> Script ExitCode := fun (r : ProcResult) => fold (fun (n : Nat) (out err : Bytes) => boolIf (success (natToInt n) out err expected) (say b"Worker transcript passed.\n" (exitCodeOf 0)) (say (bytesConcat b"Unexpected worker output\n" (bytesConcat out err)) (exitCodeOf 1))) (fun (_ : Nat) (_ _ : Bytes) => say b"Worker exited on a signal.\n" (exitCodeOf 1)) (fun (_ : FsErr) => say b"Could not start langc.\n" (exitCodeOf 1)) (fun (_ _ : Bytes) => say b"Worker timed out.\n" (exitCodeOf 1)) (say b"Worker output overflow.\n" (exitCodeOf 1)) r
+
+def worker : Option CmdSpec := cmdSpec [b"langc", b"run", b"guard.lang", b"main"] (durationOf 10000000000) 4096 4096
+def onInt : Interrupt -> Script ExitCode := fun (_ : Interrupt) => exit ExitCode (exitCodeOf 130)
+def main : Entry := entryOf 65536 0 (option (say b"Invalid test command.\n" (exitCodeOf 2)) (fun (spec : CmdSpec) => scriptBind ProcResult ExitCode (procRun spec traffic) judge) worker) onInt

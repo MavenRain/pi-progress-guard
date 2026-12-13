@@ -1,0 +1,237 @@
+-- Pi progress guard. The host passes tool and output digests, never tool text.
+-- Lists are newest first. A sample contains key, failure flag and output digest.
+def Sample : Type 0 := Prod Text (Prod Bool Text)
+def Samples : Type 0 := List Sample
+
+def noKeys : Map Text Unit := mapEmpty
+def distinctKeys : List Text -> Int := fun (keys : List Text) => natToInt (mapSize (fold (fun (k : Text) (s : Map Text Unit) => mapInsert s k unit) noKeys keys))
+
+def cyclic : Int -> List Text -> Bool := fun (hits : Int) (keys : List Text) => boolOr (intLe 6 hits) (boolAnd (intLe 1 hits) (boolAnd (intLe 10 (natToInt (listLen keys))) (intLe (distinctKeys keys) 2)))
+
+def readCycle : Text -> List Text -> Bool := fun (key : Text) (keys : List Text) => cyclic (natToInt (listLen (filter (fun (k : Text) => textEq k key) keys))) keys
+
+def keyOf : Sample -> Text := fun (s : Sample) => first s
+def failed : Sample -> Bool := fun (s : Sample) => first (second s)
+def outputOf : Sample -> Text := fun (s : Sample) => second (second s)
+def emptySamples : Samples := nil
+
+-- fold runs right to left. The index counts down from the oldest sample.
+def newest : Int -> Samples -> Samples := fun (limit : Int) (xs : Samples) => second (fold (fun (x : Sample) (acc : Prod Int Samples) => pair (intSub (first acc) 1) (boolIf (intLe (first acc) limit) (cons x (second acc)) (second acc))) (pair (natToInt (listLen xs)) emptySamples) xs)
+
+def remember : Bool -> Sample -> Samples -> Samples := fun (reading : Bool) (item : Sample) (xs : Samples) => cons item (newest 11 (filter (fun (old : Sample) => boolOr (boolNot reading) (boolOr (boolNot (textEq (keyOf old) (keyOf item))) (textEq (outputOf old) (outputOf item)))) xs))
+
+def sameSuccess : Text -> Samples -> Bool := fun (output : Text) (xs : Samples) => fold (fun (s : Sample) (acc : Bool) => boolAnd acc (boolAnd (boolNot (failed s)) (textEq (outputOf s) output))) true xs
+
+def classifyThree : Text -> Samples -> Text := fun (tool : Text) (xs : Samples) => boolIf (intLt (natToInt (listLen xs)) 3) "ok" (boolIf (fold (fun (s : Sample) (acc : Bool) => boolAnd acc (failed s)) true xs) "failure" (boolIf (boolAnd (textEq tool "bash") (sameSuccess (option "" outputOf (listGet xs 0)) xs)) "repeat" "ok"))
+
+def streak : Text -> Text -> Samples -> Text := fun (tool key : Text) (xs : Samples) => classifyThree tool (newest 3 (filter (fun (s : Sample) => textEq (keyOf s) key) xs))
+
+-- Six identical reads, or at least ten reads confined to two keys.
+def fiveReads : List Text := ["a", "a", "a", "a", "a"]
+def twoKeys : List Text := ["a", "b", "a", "b", "a", "b", "a", "b", "a", "b"]
+
+def readLimitLaw : Path (Prod Bool Bool) (pair (readCycle "a" fiveReads) (readCycle "a" (cons "a" fiveReads))) (pair false true) := refl
+
+def cycleLaw : Path (Prod (Prod Bool Bool) (Prod Bool Bool)) (pair (pair (readCycle "b" twoKeys) (readCycle "c" twoKeys)) (pair (readCycle "a" (cons "c" twoKeys)) (readCycle "a" ["a", "b", "a", "b", "a", "b", "a", "b", "a"]))) (pair (pair true false) (pair false false)) := refl
+
+def a : Sample := pair "a" (pair false "x")
+def b : Sample := pair "b" (pair false "x")
+def changed : Sample := pair "a" (pair false "y")
+def errX : Sample := pair "a" (pair true "x")
+def errY : Sample := pair "a" (pair true "y")
+
+-- A fresh read replaces earlier outputs of that key only in the read window.
+def changedReadLaw : Path (Prod Samples Samples) (pair (remember true changed [a, b, a]) (remember false changed [a, b, a])) (pair [changed, b] [changed, a, b, a]) := refl
+
+def evictionLaw : Path Samples (remember false changed [a, a, a, a, a, a, a, a, a, a, a, b]) [changed, a, a, a, a, a, a, a, a, a, a, a] := refl
+
+def failureLaw : Path (Prod Text Text) (pair (streak "edit" "a" [errY, b, errX, errX]) (streak "edit" "a" [errY, b, a, errX, errX])) (pair "failure" "ok") := refl
+
+def shellLaw : Path (Prod (Prod Text Text) (Prod Text Text)) (pair (pair (streak "bash" "a" [a, b, a, a, errY]) (streak "bash" "a" [changed, a, a])) (pair (streak "bash" "a" [a, a, errX]) (streak "read" "a" [a, a, a]))) (pair (pair "repeat" "ok") (pair "ok" "ok")) := refl
+
+-- A revision belongs to the work, not to a tool's completion time.
+-- The two windows are independent. A write run stores its last key and count.
+def Windows : Type 0 := Prod Samples Samples
+def WriteRun : Type 0 := Prod Text Int
+def Revision : Type 0 := Prod Int Text
+def Progress : Type 0 := Prod Windows (Prod WriteRun (Prod Int Revision))
+def Decision : Type 0 := Prod Progress Text
+
+def progress : Windows -> WriteRun -> Int -> Revision -> Progress := fun (w : Windows) (writes : WriteRun) (blocks : Int) (rev : Revision) => pair w (pair writes (pair blocks rev))
+def windows : Progress -> Windows := fun (p : Progress) => first p
+def reads : Progress -> Samples := fun (p : Progress) => first (windows p)
+def results : Progress -> Samples := fun (p : Progress) => second (windows p)
+def writes : Progress -> WriteRun := fun (p : Progress) => first (second p)
+def blocks : Progress -> Int := fun (p : Progress) => first (second (second p))
+def revision : Progress -> Revision := fun (p : Progress) => second (second (second p))
+def stampOf : Progress -> Text := fun (p : Progress) => intToText (first (revision p))
+def checked : Progress -> Text := fun (p : Progress) => second (revision p)
+
+def blank : Windows := pair emptySamples emptySamples
+def noWrites : WriteRun := pair "" 0
+def initial : Progress := progress blank noWrites 0 (pair 0 "")
+
+def isRead : Text -> Bool := fun (tool : Text) => boolOr (boolOr (textEq tool "read") (textEq tool "grep")) (boolOr (textEq tool "find") (textEq tool "ls"))
+
+def repeats : Progress -> Text -> Text -> Bool := fun (p : Progress) (tool key : Text) => boolOr (boolAnd (isRead tool) (readCycle key (map keyOf (reads p)))) (boolAnd (textEq tool "write") (boolAnd (textEq key (first (writes p))) (intLe 3 (second (writes p)))))
+
+def issue : Progress -> Text -> Text -> Text -> Text := fun (p : Progress) (tool key reason : Text) => boolIf (boolAnd (textEq reason "ok") (repeats p tool key)) "repeat" reason
+
+def strike : Progress -> Bool -> Text -> Decision := fun (p : Progress) (observe : Bool) (reason : Text) => boolIf (textEq reason "ok") (pair p "ok") (pair (progress (windows p) (writes p) (intAdd (blocks p) 1) (revision p)) (boolIf observe (boolIf (intEq (blocks p) 0) "observe" "ok") (textConcat (boolIf (intEq (blocks p) 0) "block-" "stop-") reason)))
+
+def ask : Progress -> Bool -> Text -> Text -> Decision := fun (p : Progress) (observe : Bool) (tool key : Text) => strike p observe (issue p tool key (streak tool key (results p)))
+
+-- Every successful mutation invalidates evidence, including identical writes.
+-- Only a new write or an edit can clear the windows and prior strikes.
+def mutate : Progress -> Text -> Text -> Progress := fun (p : Progress) (tool key : Text) => (fun (next : Revision) => boolIf (boolAnd (textEq tool "write") (textEq key (first (writes p)))) (progress (windows p) (pair key (intAdd (second (writes p)) 1)) (blocks p) next) (progress blank (boolIf (textEq tool "write") (pair key 1) noWrites) 0 next)) (pair (intAdd (first (revision p)) 1) "")
+
+def accumulate : Progress -> Text -> Sample -> Text -> Progress := fun (p : Progress) (tool : Text) (s : Sample) (proof : Text) => progress (pair (boolIf (isRead tool) (remember true s (reads p)) (reads p)) (remember false s (results p))) (writes p) (blocks p) (pair (first (revision p)) (boolIf (textEq proof "") (checked p) (boolIf (failed s) "" proof)))
+
+def record : Progress -> Text -> Text -> Sample -> Text -> Progress := fun (p : Progress) (tool stamp : Text) (s : Sample) (proof : Text) => boolIf (boolAnd (boolNot (failed s)) (boolOr (textEq tool "write") (textEq tool "edit"))) (mutate p tool (keyOf s)) (boolIf (textEq stamp (stampOf p)) (accumulate p tool s proof) p)
+
+-- Proof is the output snapshot at the end of an exact check, or "" for any other tool.
+def stalled : Progress := progress (pair [a, a, a, a, a, a] [errX, errY, errX]) (pair "a" 3) 0 (pair 0 "old")
+def warned : Progress := first (ask stalled false "edit" "a")
+
+def strikeLaw : Path (Prod (Prod Text Text) (Prod Int Text)) (pair (pair (second (ask stalled false "edit" "a")) (second (ask warned false "write" "a"))) (pair (blocks warned) (second (ask warned false "read" "b")))) (pair (pair "block-failure" "stop-failure") (pair 1 "ok")) := refl
+
+def observeLaw : Path (Prod Text Text) (pair (second (ask stalled true "read" "a")) (second (ask (first (ask stalled true "read" "a")) true "read" "a"))) (pair "observe" "ok") := refl
+
+def edited : Progress := record warned "edit" "0" a ""
+def resetLaw : Path (Prod Progress Progress) (pair edited (record warned "write" "0" b "")) (pair (progress blank noWrites 0 (pair 1 "")) (progress blank (pair "b" 1) 0 (pair 1 ""))) := refl
+
+def writeOne : Progress := record initial "write" "0" a ""
+def writeTwo : Progress := record writeOne "write" "1" a ""
+def writeThree : Progress := record writeTwo "write" "2" a ""
+def repeatWriteLaw : Path (Prod (Prod Text Text) Progress) (pair (pair (second (ask writeTwo false "write" "a")) (second (ask writeThree false "write" "a"))) (record warned "write" "0" a "")) (pair (pair "ok" "block-repeat") (progress (windows warned) (pair "a" 4) 1 (pair 1 ""))) := refl
+
+def passed : Progress := record edited "bash" "1" b "new"
+def proofLaw : Path (Prod Progress (Prod Text Text)) (pair (record edited "bash" "0" b "old") (pair (checked passed) (checked (record passed "bash" "1" errX "new")))) (pair edited (pair "new" "")) := refl
+
+def liveReads : Progress := record (record initial "read" "0" a "") "read" "0" changed ""
+def recordLaw : Path (Prod Windows Windows) (pair (windows liveReads) (windows (record liveReads "bash" "0" b ""))) (pair (pair [changed] [changed, a]) (pair [changed] [b, changed, a])) := refl
+
+-- File and command are "-" when not requested, "!" when invalid.
+-- A missing or empty file is "0". Other values are SHA-256 digests.
+def Requirements : Type 0 := Prod Text Text
+def Options : Type 0 := Prod Bool Bool
+def GuardConfig : Type 0 := Prod Requirements Options
+def Run : Type 0 := Prod (Prod GuardConfig Progress) (Prod Bool Text)
+def Settlement : Type 0 := Prod Bool Text
+
+def runOf : GuardConfig -> Progress -> Bool -> Text -> Run := fun (cfg : GuardConfig) (p : Progress) (used : Bool) (last : Text) => pair (pair cfg p) (pair used last)
+def config : Run -> GuardConfig := fun (r : Run) => first (first r)
+def requirements : Run -> Requirements := fun (r : Run) => first (config r)
+def observing : Run -> Bool := fun (r : Run) => first (second (config r))
+def recoverLength : Run -> Bool := fun (r : Run) => second (second (config r))
+def work : Run -> Progress := fun (r : Run) => second (first r)
+def retried : Run -> Bool := fun (r : Run) => first (second r)
+def latest : Run -> Text := fun (r : Run) => second (second r)
+
+def requested : Text -> Bool := fun (v : Text) => boolNot (textEq v "-")
+def enabled : Requirements -> Bool := fun (req : Requirements) => boolOr (requested (first req)) (requested (second req))
+def invalid : Requirements -> Text -> Bool := fun (req : Requirements) (after : Text) => boolOr (boolOr (textEq (first req) "!") (textEq (second req) "!")) (boolOr (textEq after "!") (boolNot (boolEq (requested (first req)) (requested after))))
+
+def missing : Bool -> Bool -> Text := fun (file check : Bool) => boolIf file (boolIf check "both" "file") (boolIf check "check" "verified")
+
+def evidence : Requirements -> Progress -> Text -> Text := fun (req : Requirements) (p : Progress) (after : Text) => boolIf (boolNot (enabled req)) "ok" (boolIf (invalid req after) "invalid" (missing (boolAnd (requested (first req)) (boolOr (textEq after "0") (textEq after (first req)))) (boolAnd (requested (second req)) (boolNot (textEq (checked p) after)))))
+
+def checkProof : Requirements -> Text -> Text -> Text -> Text := fun (req : Requirements) (tool command after : Text) => boolIf (boolAnd (textEq tool "bash") (boolAnd (requested (second req)) (textEq command (second req)))) after ""
+
+def correction : Run -> Text -> Text -> Settlement := fun (r : Run) (stop need : Text) => (fun (denied : Settlement) => boolIf (boolOr (observing r) (boolOr (retried r) (intLe 2 (blocks (work r))))) denied (boolIf (textEq (latest r) "length") (boolIf (recoverLength r) (pair true (textConcat "recover-" need)) denied) (boolIf (boolAnd (textEq stop "stop") (textEq (latest r) "other")) (pair true (textConcat "retry-" need)) denied))) (pair (retried r) (textConcat "missing-" need))
+
+def complete : Run -> Text -> Text -> Settlement := fun (r : Run) (stop need : Text) => boolIf (boolOr (textEq need "verified") (textEq need "invalid")) (pair (retried r) need) (correction r stop need)
+
+def interrupted : Run -> Bool := fun (r : Run) => boolOr (textEq (latest r) "aborted") (textEq (latest r) "error")
+
+def settle : Run -> Text -> Text -> Text -> Settlement := fun (r : Run) (outcome stop after : Text) => boolIf (boolOr (textEq outcome "pending") (boolNot (enabled (requirements r)))) (pair (retried r) "ok") (boolIf (boolAnd (textEq outcome "completed") (boolNot (interrupted r))) (complete r stop (evidence (requirements r) (work r) after)) (pair (retried r) "aborted"))
+
+def both : Requirements := pair "old" "test"
+def requireBoth : GuardConfig := pair both (pair false false)
+def incomplete : Run := runOf requireBoth initial false "other"
+def truncated : Run := runOf (pair both (pair false true)) initial false "length"
+
+def evidenceLaw : Path (Prod (Prod Text Text) (Prod Text Text)) (pair (pair (evidence both passed "new") (evidence both passed "later")) (pair (evidence both initial "old") (evidence both initial "0"))) (pair (pair "verified" "check") (pair "both" "both")) := refl
+
+def singleLaw : Path (Prod (Prod Text Text) (Prod Text Text)) (pair (pair (evidence (pair "old" "-") initial "old") (evidence (pair "0" "-") initial "new")) (pair (evidence (pair "-" "test") (record initial "bash" "0" a "-") "-") (evidence (pair "-" "-") initial "-"))) (pair (pair "file" "verified") (pair "verified" "ok")) := refl
+
+def invalidLaw : Path (Prod Text (Prod Text Text)) (pair (evidence both passed "!") (pair (evidence (pair "!" "-") initial "new") (evidence (pair "-" "!") initial "-"))) (pair "invalid" (pair "invalid" "invalid")) := refl
+
+def exactLaw : Path (Prod (Prod Text Text) (Prod Text Text)) (pair (pair (checkProof both "bash" "test" "new") (checkProof both "bash" "other" "new")) (pair (checkProof both "read" "test" "new") (checkProof (pair "-" "-") "bash" "-" "-"))) (pair (pair "new" "") (pair "" "")) := refl
+
+def requestLaw : Path (Prod Settlement Settlement) (pair (settle incomplete "completed" "stop" "old") (settle (runOf requireBoth initial true "other") "completed" "stop" "old")) (pair (pair true "retry-both") (pair true "missing-both")) := refl
+
+def cutoffLaw : Path (Prod Settlement (Prod Settlement Settlement)) (pair (settle truncated "completed" "other" "old") (pair (settle (runOf requireBoth initial false "length") "completed" "other" "old") (settle (runOf (config truncated) initial false "partial") "completed" "stop" "old"))) (pair (pair true "recover-both") (pair (pair false "missing-both") (pair false "missing-both"))) := refl
+
+def settledLaw : Path (Prod Settlement (Prod Settlement Settlement)) (pair (settle incomplete "pending" "stop" "old") (pair (settle truncated "aborted" "other" "old") (settle (runOf requireBoth passed false "other") "completed" "stop" "new"))) (pair (pair false "ok") (pair (pair false "aborted") (pair false "verified"))) := refl
+
+def stopped : Run := runOf requireBoth (first (ask warned false "edit" "a")) false "other"
+def vetoLaw : Path (Prod Settlement (Prod Settlement Settlement)) (pair (settle (runOf (pair both (pair true true)) initial false "length") "completed" "other" "old") (pair (settle stopped "completed" "stop" "0") (settle stopped "completed" "stop" "old"))) (pair (pair false "missing-both") (pair (pair false "missing-both") (pair false "missing-file"))) := refl
+
+-- Private, line-oriented protocol. The adapter sends only fixed tokens and digests.
+-- A start stamp lets the host correlate out-of-order ends by Pi's toolCallId.
+def Reply : Type 0 := Prod Run Text
+def idle : Run := runOf (pair (pair "-" "-") (pair false false)) initial false "other"
+def Fields : Type 0 := List Text
+def Handler : Type 0 := Run -> Fields -> Reply
+def field : Fields -> Nat -> Text := fun (xs : Fields) (i : Nat) => option "" (fun (v : Text) => v) (listGet xs i)
+def frame : Fields -> Text -> Int -> Bool := fun (xs : Fields) (name : Text) (n : Int) => boolAnd (textEq (field xs 0) name) (intEq (natToInt (listLen xs)) n)
+
+def beginFrame : Handler := fun (_ : Run) (xs : Fields) => pair (runOf (pair (pair (field xs 1) (field xs 2)) (pair (textEq (field xs 3) "yes") (textEq (field xs 4) "yes"))) initial false "other") "ready-v1"
+
+def withWork : Run -> Decision -> Reply := fun (r : Run) (d : Decision) => pair (runOf (config r) (first d) (retried r) (latest r)) (second d)
+
+def onCall : Handler := fun (r : Run) (xs : Fields) => withWork r (ask (work r) (observing r) (field xs 1) (field xs 2))
+
+def onStart : Handler := fun (r : Run) (_ : Fields) => pair r (stampOf (work r))
+
+-- end TOOL KEY STAMP ok|failed OUTPUT COMMAND FILE
+def onEnd : Handler := fun (r : Run) (xs : Fields) => withWork r (pair (record (work r) (field xs 1) (field xs 3) (pair (field xs 2) (pair (boolNot (textEq (field xs 4) "ok")) (field xs 5))) (checkProof (requirements r) (field xs 1) (field xs 6) (field xs 7))) "ok")
+
+def onMessage : Handler := fun (r : Run) (xs : Fields) => pair (runOf (config r) (work r) (retried r) (field xs 1)) "ok"
+
+def onSettle : Handler := fun (r : Run) (xs : Fields) => (fun (d : Settlement) => pair (runOf (config r) (work r) (first d) (latest r)) (second d)) (settle r (field xs 1) (field xs 2) (field xs 3))
+
+def badFrame : Handler := fun (r : Run) (_ : Fields) => pair r "error"
+
+-- Select a function first because boolIf is strict in its branches.
+def route : Fields -> Handler := fun (xs : Fields) => boolIf (frame xs "begin" 5) beginFrame (boolIf (frame xs "call" 3) onCall (boolIf (frame xs "start" 1) onStart (boolIf (frame xs "end" 8) onEnd (boolIf (frame xs "message" 2) onMessage (boolIf (frame xs "settle" 4) onSettle badFrame)))))
+
+def dispatch : Run -> Text -> Reply := fun (r : Run) (line : Text) => (fun (xs : Fields) => route xs r xs) (textSplit " " line)
+
+def opening : Reply := dispatch idle "begin old test no yes"
+def opened : Run := first opening
+def mutated : Run := first (dispatch opened "end edit a 0 ok x - -")
+def stale : Run := first (dispatch mutated "end bash b 0 ok x test new")
+def fresh : Run := first (dispatch stale "end bash b 1 ok x test new")
+
+def openingLaw : Path (Prod Text (Prod GuardConfig Text)) (pair (second opening) (pair (config opened) (second (dispatch opened "start")))) (pair "ready-v1" (pair (pair both (pair false true)) "0")) := refl
+
+def trafficLaw : Path (Prod Text (Prod Text Text)) (pair (second (dispatch mutated "start")) (pair (second (dispatch stale "settle completed stop new")) (second (dispatch fresh "settle completed stop new")))) (pair "1" (pair "retry-check" "verified")) := refl
+
+def lengthEnd : Run := first (dispatch opened "message length")
+def correctionFrame : Reply := dispatch lengthEnd "settle completed other old"
+def messageLaw : Path (Prod Text Text) (pair (second correctionFrame) (second (dispatch (first correctionFrame) "settle completed stop old"))) (pair "recover-both" "missing-both") := refl
+
+-- A projected stop may precede a later message_end error or cancellation.
+def interruptionLaw : Path (Prod (Prod Text Text) (Prod Text Text)) (pair (pair (second (dispatch (first (dispatch opened "message aborted")) "settle completed stop old")) (second (dispatch (first (dispatch fresh "message error")) "settle completed stop new"))) (pair (second (dispatch (first (dispatch opened "message error")) "settle completed stop old")) (second (dispatch (first (dispatch fresh "message aborted")) "settle pending stop new")))) (pair (pair "aborted" "aborted") (pair "aborted" "ok")) := refl
+
+def callFrame : Reply := dispatch (runOf requireBoth stalled false "other") "call edit a"
+def callLaw : Path (Prod Text Text) (pair (second callFrame) (second (dispatch (first callFrame) "call edit a"))) (pair "block-failure" "stop-failure") := refl
+
+def badFrameLaw : Path (Prod Reply Reply) (pair (dispatch opened "end edit a") (dispatch opened "nonsense")) (pair (pair opened "error") (pair opened "error")) := refl
+
+def answer : Run -> Bytes -> Prod Run Bytes := fun (r : Run) (line : Bytes) => (fun (d : Reply) => pair (first d) (bytesConcat (textToBytes (second d)) b"\n")) (option (pair r "error") (dispatch r) (bytesToText line))
+
+def lineLaw : Path (Prod (Prod Run Bytes) (Prod Run Bytes)) (pair (answer opened b"start") (answer opened b"")) (pair (pair opened b"0\n") (pair opened b"error\n")) := refl
+
+-- Serve one task. Steps have a 512-byte input limit and 64 KiB of retained state.
+def respond : Prod Run Bytes -> Script (Sum ExitCode Run) := fun (reply : Prod Run Bytes) => scriptBind (Result StdioErr Unit) (Sum ExitCode Run) (writeStdout (second reply)) (fun (result : Result StdioErr Unit) => scriptPure (Sum ExitCode Run) (resultCase StdioErr Unit (Sum ExitCode Run) (fun (_ : StdioErr) => inl (exitCodeOf 1)) (fun (_ : Unit) => inr (first reply)) result))
+
+def step : Run -> StdinFrame -> Script (Sum ExitCode Run) := fun (r : Run) (f : StdinFrame) => fold (fun (line : Bytes) => respond (answer r line)) (respond (pair r b"error\n")) f
+
+def finish : Run -> StdinEnd -> Script ExitCode := fun (_ : Run) (e : StdinEnd) => scriptPure ExitCode (fold (exitCodeOf 0) (exitCodeOf 2) (fun (_ : Nat) => exitCodeOf 3) e)
+
+def onInterrupt : Interrupt -> Script ExitCode := fun (_ : Interrupt) => exit ExitCode (exitCodeOf 130)
+
+def main : Serve := serveOf 69632 4 (frameLines 512) 65536 (pack Run (pair idle (pair step finish))) onInterrupt

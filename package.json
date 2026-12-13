@@ -1,0 +1,28 @@
+{
+  "name": "pi-progress-guard",
+  "version": "0.1.0",
+  "description": "Detect repeated Pi tool calls and verify file or command evidence with an errand-lang worker.",
+  "type": "module",
+  "keywords": [
+    "pi-package"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/MavenRain/pi-progress-guard.git"
+  },
+  "files": [
+    "index.ts",
+    "src",
+    "guard.lang",
+    "INVESTIGATION.md"
+  ],
+  "pi": {
+    "extensions": [
+      "./index.ts"
+    ]
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-ai": "*"
+  }
+}
